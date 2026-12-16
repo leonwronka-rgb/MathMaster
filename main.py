@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 import logging
 import tkinter as tk
 from tkinter import messagebox
@@ -24,7 +25,7 @@ def main() -> None:
         ctk.set_default_color_theme(config.color_theme)
         app = MathMasterApp(config)
         icon_path = config.icon_path
-        if icon_path.is_file():
+        if sys.platform == "win32" and icon_path.is_file():
             app.iconbitmap(default=str(icon_path))
         else:
             logging.getLogger(__name__).warning("Application icon not found: %s", icon_path)

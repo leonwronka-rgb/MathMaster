@@ -43,7 +43,7 @@ class AppConfig:
 
     @property
     def icon_path(self) -> Path:
-        return resource_path("assets", "icons", "mathmaster.ico")
+        return resource_path("assets", "icons", "mathmaster.icns")
 
     @classmethod
     def from_environment(cls) -> AppConfig:

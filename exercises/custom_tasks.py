@@ -4,14 +4,17 @@ import hashlib
 import http.client
 import ipaddress
 import json
+import logging
 import random
 import socket
 import sqlite3
 import ssl
+import re
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import sympy as sp
@@ -206,6 +209,7 @@ class TaskImportResult:
     invalid: int
     duplicates: int
     set_name: str
+    set_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,6 +277,7 @@ class CustomTaskService:
         self.engine = engine or MathEngine(rng)
         self.rng = rng or random.Random()
         self.gamification = GamificationService(database)
+        self.logger = logging.getLogger(__name__)
 
     def list_sets(self, user_id: int) -> tuple[CustomTaskSet, ...]:
         try:
@@ -514,6 +519,7 @@ class CustomTaskService:
             payload = json.loads(content, object_pairs_hook=self._unique_object)
         except (json.JSONDecodeError, CustomTaskError, RecursionError) as error:
             raise CustomTaskError("Plik nie zawiera poprawnego JSON.") from error
+        payload = self._normalize_simple_question_json(payload, source)
         if (
             not isinstance(payload, dict)
             or type(payload.get("format_version")) is not int
@@ -578,6 +584,58 @@ class CustomTaskService:
         except sqlite3.Error as error:
             raise CustomTaskStorageError("Nie udało się sprawdzić duplikatów.") from error
 
+    @staticmethod
+    def _normalize_simple_question_json(payload: object, source: str) -> object:
+        """Adapt a simple question/answers/correct JSON file to the task bundle format."""
+        if isinstance(payload, dict) and "format_version" in payload:
+            return payload
+        if isinstance(payload, dict) and "question" in payload:
+            raw_tasks = [payload]
+        elif isinstance(payload, list):
+            raw_tasks = payload
+        else:
+            return payload
+
+        tasks: list[dict[str, Any]] = []
+        for index, raw in enumerate(raw_tasks, start=1):
+            if not isinstance(raw, dict):
+                tasks.append(raw)
+                continue
+            task = dict(raw)
+            answers = task.get("answers")
+            correct = task.get("correct")
+            if isinstance(answers, dict):
+                normalized_answers = [
+                    (str(key).strip().upper(), value) for key, value in answers.items()
+                ]
+                keys = [key for key, _value in normalized_answers]
+                correct_key = str(correct).strip().upper() if isinstance(correct, str) else ""
+                valid_keys = all(key in "ABCDEFGHIJ" and len(key) == 1 for key in keys)
+                if (
+                    not normalized_answers or not valid_keys
+                    or len(set(keys)) != len(keys)
+                    or correct_key not in keys
+                ):
+                    # Force the common importer validator to reject incomplete or
+                    # ambiguous answer mappings instead of guessing.
+                    task["choices"] = None
+                    task["answer"] = ""
+                else:
+                    ordered_answers = sorted(normalized_answers, key=lambda item: item[0])
+                    task["choices"] = [value for _key, value in ordered_answers]
+                    task["answer"] = dict(normalized_answers)[correct_key]
+            task.setdefault("id", f"simple-question-{index}")
+            task.setdefault("name", f"Pytanie {index}")
+            task.setdefault("difficulty", 1)
+            task.setdefault("explanation", "Brak dodatkowego wyjaśnienia.")
+            tasks.append(task)
+        return {
+            "format_version": 1,
+            "name": Path(source).stem or "Importowane pytania",
+            "category": "Arytmetyka",
+            "tasks": tasks,
+        }
+
     def import_preview(
         self,
         user_id: int,
@@ -587,7 +645,20 @@ class CustomTaskService:
         allow_duplicate_set: bool = False,
     ) -> TaskImportResult:
         if preview.duplicate_set and not allow_duplicate_set:
-            return TaskImportResult(0, preview.invalid_count, preview.duplicate_count, preview.name)
+            existing = self.find_set_by_content_hash(user_id, preview.content_hash)
+            self.logger.info(
+                "Question import skipped: duplicate set; user_id=%s source=%s set_id=%s",
+                user_id,
+                preview.source,
+                existing.id if existing else None,
+            )
+            return TaskImportResult(
+                0,
+                preview.invalid_count,
+                preview.duplicate_count,
+                existing.name if existing else preview.name,
+                existing.id if existing else None,
+            )
         if preview.source_kind not in {"file", "url"}:
             raise CustomTaskError("Nieobsługiwane źródło importu.")
         set_name = self._required_text(preview.name, "Nazwa zestawu", 120)
@@ -601,6 +672,11 @@ class CustomTaskService:
         invalid = preview.invalid_count
         duplicates = preview.duplicate_count
         if not eligible:
+            self.logger.warning(
+                "Question import failed: no selected valid questions; user_id=%s source=%s",
+                user_id,
+                preview.source,
+            )
             return TaskImportResult(0, invalid, duplicates, preview.name)
         source_label = (
             f"Pobrano z {urlsplit(preview.source_url).hostname or preview.source}"
@@ -656,15 +732,58 @@ class CustomTaskService:
                         duplicates += 1
                 if not imported:
                     raise CustomTaskError("Nie zaimportowano zadań; wszystkie są duplikatami.")
-            return TaskImportResult(imported, invalid, duplicates, set_name)
+            self.logger.info(
+                "SUCCESS question_import: user_id=%s source=%s database=%s set_id=%s "
+                "set_name=%r imported=%s invalid=%s duplicates=%s",
+                user_id,
+                preview.source,
+                self.database.path,
+                set_id,
+                set_name,
+                imported,
+                invalid,
+                duplicates,
+            )
+            return TaskImportResult(imported, invalid, duplicates, set_name, set_id)
         except CustomTaskError:
             raise
         except sqlite3.IntegrityError as error:
+            self.logger.exception(
+                "Question import failed: database integrity error; user_id=%s source=%s",
+                user_id,
+                preview.source,
+            )
             raise CustomTaskError("Ten zestaw został już zaimportowany.") from error
         except sqlite3.Error as error:
+            self.logger.exception(
+                "Question import failed: database error; user_id=%s source=%s",
+                user_id,
+                preview.source,
+            )
             raise CustomTaskStorageError("Import zestawu nie powiódł się.") from error
 
+    def find_set_by_content_hash(
+        self, user_id: int, content_hash: str
+    ) -> CustomTaskSet | None:
+        try:
+            with self.database.transaction() as connection:
+                row = connection.execute(
+                    """
+                    SELECT s.id, s.name, s.category, s.source_kind, s.source,
+                           s.source_url, s.downloaded_at, COUNT(t.id) AS task_count
+                    FROM custom_task_sets AS s
+                    LEFT JOIN user_custom_tasks AS t ON t.set_id = s.id
+                    WHERE s.user_id = ? AND s.content_hash = ?
+                    GROUP BY s.id
+                    """,
+                    (user_id, content_hash),
+                ).fetchone()
+            return self._set_from_row(row) if row is not None else None
+        except sqlite3.Error as error:
+            raise CustomTaskStorageError("Nie udało się odnaleźć zaimportowanego zestawu.") from error
+
     def fetch_json(self, url: str) -> FetchedTaskBundle:
+        self.logger.info("URL download started: stage=download url=%s", self._safe_url_for_log(url))
         current_url = self._repository_raw_url(url.strip())
         if not current_url or len(current_url) > 2_048:
             raise TaskDownloadError("Adres HTTPS jest pusty lub przekracza 2048 znaków.")
@@ -705,6 +824,7 @@ class CustomTaskService:
                     current_url = urljoin(current_url, location)
                     continue
                 if response.status != 200:
+                    self.logger.error("URL download failed: stage=http status=%s url=%s", response.status, self._safe_url_for_log(current_url))
                     raise TaskDownloadError(
                         f"Serwer zwrócił odpowiedź HTTP {response.status}."
                     )
@@ -715,6 +835,7 @@ class CustomTaskService:
                     "text/plain",
                     "application/octet-stream",
                 }:
+                    self.logger.error("URL download failed: stage=format content_type=%s url=%s", content_type, self._safe_url_for_log(current_url))
                     raise TaskDownloadError(
                         f"Nieobsługiwany typ odpowiedzi: {content_type or 'brak'}."
                     )
@@ -748,15 +869,104 @@ class CustomTaskService:
                     host,
                     datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 )
-            except TaskDownloadError:
+            except TaskDownloadError as error:
+                self.logger.warning(
+                    "URL download failed: stage=download_or_http url=%s error_type=%s reason=%s",
+                    self._safe_url_for_log(current_url), type(error).__name__, error,
+                )
                 raise
             except (OSError, ssl.SSLError, http.client.HTTPException, TimeoutError) as error:
+                self.logger.exception("URL download failed: stage=download url=%s error_type=%s", self._safe_url_for_log(current_url), type(error).__name__)
                 raise TaskDownloadError(
                     "Nie udało się bezpiecznie pobrać zestawu JSON."
                 ) from error
             finally:
                 connection.close()
         raise TaskDownloadError("Adres przekroczył limit przekierowań.")
+
+    @staticmethod
+    def _safe_url_for_log(url: str) -> str:
+        parts = urlsplit(url.strip())
+        # Paths can contain signed tokens; only log the transport and host.
+        return f"{parts.scheme}://{parts.hostname or '[invalid-host]'}"[:300]
+
+    def download_and_export_json(
+        self, url: str, output_dir: Path,
+        progress: Callable[[str], None] | None = None,
+    ) -> tuple[Path, str]:
+        """Fetch JSON, validate every question against the importer, then save an importable bundle."""
+        if progress:
+            progress("Pobieranie danych…")
+        fetched = self.fetch_json(url)
+        if progress:
+            progress("Przetwarzanie zestawu…")
+        self.logger.info("URL processing started: stage=parse source=%s", fetched.source_name)
+        try:
+            payload = json.loads(fetched.content, object_pairs_hook=self._unique_object)
+            normalized = self._normalize_simple_question_json(payload, fetched.source_name)
+            if not isinstance(normalized, dict) or not isinstance(normalized.get("tasks"), list):
+                raise CustomTaskError("Źródło nie zawiera obsługiwanego zestawu pytań JSON.")
+            # Run the same full schema validation used by the importer. This preview is
+            # only validation; it does not persist any imported task records.
+            preview = self.preview_import(
+                json.dumps(normalized, ensure_ascii=False), 0,
+                source_kind="url", source=fetched.source_name,
+                source_url=fetched.final_url, downloaded_at=fetched.downloaded_at,
+            )
+            failures = [record for record in preview.records if record.errors or record.task is None]
+            if failures:
+                self.logger.error("URL processing failed: stage=validation source=%s invalid=%s", fetched.source_name, len(failures))
+                raise CustomTaskError(
+                    f"Walidacja zestawu nie powiodła się: {len(failures)} pytań ma nieprawidłową strukturę."
+                )
+            records = [record.task for record in preview.records]
+            export_payload = {
+                "format_version": 1,
+                "name": preview.name,
+                "category": preview.category,
+                "tasks": [
+                    {
+                        "id": task["external_id"], "name": task["name"],
+                        "question": task["question"], "answer": task["answer"],
+                        "difficulty": _DIFFICULTY_EXPORT[task["difficulty"]],
+                        "explanation": task["explanation"], "category": task["category"],
+                        "topic": task["topic"].value, "xp_points": task["xp_points"],
+                        "hints": list(task["hints"]), "choices": list(task["choices"]),
+                    }
+                    for task in records
+                ],
+            }
+            try:
+                content = json.dumps(export_payload, ensure_ascii=False, indent=2)
+            except (TypeError, ValueError):
+                self.logger.exception("URL processing failed: stage=serialization source=%s", fetched.source_name)
+                raise
+            # Re-import the exact serialized text before any file is created.
+            round_trip = self.preview_import(content, 0, source=fetched.source_name)
+            if len(round_trip.records) != len(records) or any(
+                item.errors or item.task is None for item in round_trip.records
+            ):
+                raise CustomTaskError("Wygenerowany JSON nie przechodzi ponownej walidacji importera.")
+        except (json.JSONDecodeError, CustomTaskError, RecursionError) as error:
+            self.logger.exception("URL processing failed: stage=parse_or_validation source=%s error_type=%s", fetched.source_name, type(error).__name__)
+            raise
+
+        safe_name = re.sub(r"[^\w.-]+", "_", preview.name, flags=re.UNICODE).strip("._") or "zestaw_z_url"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        for suffix in range(0, 10_000):
+            filename = f"{safe_name}.json" if suffix == 0 else f"{safe_name}_{suffix}.json"
+            destination = output_dir / filename
+            try:
+                with destination.open("x", encoding="utf-8", newline="\n") as stream:
+                    stream.write(content)
+                self.logger.info("URL export succeeded: stage=save source=%s path=%s questions=%s", fetched.source_name, destination, len(records))
+                return destination, content
+            except FileExistsError:
+                continue
+            except OSError:
+                self.logger.exception("URL export failed: stage=save source=%s path=%s", fetched.source_name, destination)
+                raise
+        raise CustomTaskStorageError("Nie udało się znaleźć wolnej nazwy pliku JSON.")
 
     def generate_exercises(
         self,
@@ -990,7 +1200,9 @@ class CustomTaskService:
         name = text_field("name", "Nazwa zadania", MAX_TASK_NAME, required=False) or external_id
         question = text_field("question", "Treść zadania", MAX_QUESTION)
         answer = text_field("answer", "Poprawna odpowiedź", MAX_ANSWER)
-        explanation = text_field("explanation", "Wyjaśnienie", MAX_EXPLANATION)
+        explanation = text_field(
+            "explanation", "Wyjaśnienie", MAX_EXPLANATION, required=False
+        )
         category_value = raw.get("category", default_category)
         try:
             category = self._category(category_value)
@@ -1050,7 +1262,8 @@ class CustomTaskService:
                 for item in choices_raw
             ]
         if choices and answer and not any(
-            self._normalized_answer(choice) == self._normalized_answer(answer)
+            self._normalized_answer(self._choice_value(choice))
+            == self._normalized_answer(answer)
             for choice in choices
         ):
             errors.append("Poprawna odpowiedź musi występować wśród odpowiedzi do wyboru.")
@@ -1311,6 +1524,16 @@ class CustomTaskService:
             return self._normalized_answer(submitted) == self._normalized_answer(
                 exercise.answer
             )
+
+    @staticmethod
+    def _choice_value(choice: str) -> str:
+        if (
+            len(choice) >= 3
+            and choice[0].upper() in "ABCDEFGHIJ"
+            and choice[1:3] in {". ", ") ", ": "}
+        ):
+            return choice[3:]
+        return choice
 
     @staticmethod
     def _resolve_public_https(url: str) -> tuple[Any, tuple[str, ...]]:

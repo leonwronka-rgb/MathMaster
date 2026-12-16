@@ -5,7 +5,7 @@ import random
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from accounts.auth import AuthService
 from database.database import Database
@@ -14,6 +14,7 @@ from exercises.custom_tasks import (
     CustomTaskService,
     TaskDownloadError,
 )
+from exercises.custom_task_screen import CustomTaskScreen
 from mathematics.engine import MathEngine
 from mathematics.topics import Topic
 
@@ -141,7 +142,83 @@ class CustomTaskServiceTests(unittest.TestCase):
         self.assertEqual(second.duplicate_count, 2)
         result = self.service.import_preview(self.user.id, second)
         self.assertEqual(result.imported, 0)
+        self.assertIsNotNone(result.set_id)
+        self.assertEqual(result.set_id, self.service.list_sets(self.user.id)[0].id)
         self.assertEqual(len(self.service.list_tasks(self.user.id)), 1)
+
+    def test_existing_import_can_start_practice_and_scroll_to_session(self) -> None:
+        simple_question = json.dumps(
+            {
+                "question": "Ile to 2+2?",
+                "answers": {"B": "4", "A": "3"},
+                "correct": "B",
+            },
+            ensure_ascii=False,
+        )
+        preview = self.service.preview_import(
+            simple_question, self.user.id, source="set.json"
+        )
+        with self.assertLogs("exercises.custom_tasks", level="INFO") as logs:
+            first_import = self.service.import_preview(self.user.id, preview)
+        self.assertTrue(any("SUCCESS question_import" in line for line in logs.output))
+        self.assertTrue(any(str(self.database.path) in line for line in logs.output))
+        duplicate_preview = self.service.preview_import(
+            simple_question, self.user.id, source="set.json"
+        )
+        duplicate_import = self.service.import_preview(
+            self.user.id, duplicate_preview
+        )
+
+        self.assertEqual(first_import.imported, 1)
+        self.assertEqual(duplicate_import.imported, 0)
+        self.assertEqual(duplicate_import.set_id, first_import.set_id)
+
+        screen = object.__new__(CustomTaskScreen)
+        screen.user_id = self.user.id
+        screen.service = self.service
+        screen.logger = Mock()
+        screen.set_filter = Mock()
+        screen.refresh_tasks = Mock()
+        screen.question = Mock()
+        screen.practice_counter = Mock()
+        screen.practice_source = Mock()
+        screen.choices = Mock()
+        screen.answer = Mock()
+        screen.check_button = Mock()
+        screen.next_button = Mock()
+        screen.hint_button = Mock()
+        screen.feedback = Mock()
+        screen._message = Mock()
+        screen.update_idletasks = Mock()
+        screen._parent_canvas = Mock()
+
+        screen._start_imported_practice(first_import)
+
+        self.assertEqual(len(screen.queue), 1)
+        self.assertEqual(screen.queue[0].question, "Ile to 2+2?")
+        self.assertEqual(screen.queue[0].answer, "4")
+        self.assertIs(screen.current_exercise, screen.queue[0])
+        screen.question.configure.assert_called_once_with(text="Ile to 2+2?")
+        screen.choices.configure.assert_called_once_with(
+            values=["A. 3", "B. 4"]
+        )
+        screen.choices.set.assert_called_once_with("A. 3")
+        screen.answer.insert.assert_called_once_with(0, "3")
+        screen._choice_selected("B. 4")
+        self.assertEqual(screen.answer.insert.call_args.args, (0, "4"))
+        screen._parent_canvas.yview_moveto.assert_called_once_with(1.0)
+        screen.answer.focus_set.assert_called_once()
+        self.assertIn(
+            "Rozpoczęto rozwiązywanie",
+            screen.feedback.configure.call_args.kwargs["text"],
+        )
+
+        screen._start_imported_practice(duplicate_import)
+        self.assertEqual(screen._parent_canvas.yview_moveto.call_count, 2)
+        self.assertIn(
+            "Uruchomiono istniejący zestaw",
+            screen.feedback.configure.call_args.kwargs["text"],
+        )
 
     def test_json_export_round_trip_preserves_polish_text_and_category_filter(self) -> None:
         first = self.service.preview_import(_bundle(), self.user.id, source="zestaw.json")
@@ -258,6 +335,101 @@ class CustomTaskServiceTests(unittest.TestCase):
         ):
             with self.assertRaises(TaskDownloadError):
                 self.service.fetch_json("https://example.org/tasks.json")
+
+    def test_https_downloader_handles_success_http_error_format_and_timeout(self) -> None:
+        class Response:
+            status = 200
+
+            def __init__(self, content_type="application/json", body=b'{"ok":true}'):
+                self.content_type = content_type
+                self.body = body
+
+            def getheader(self, name, default=""):
+                return {"Content-Type": self.content_type,
+                        "Content-Encoding": "identity",
+                        "Content-Length": str(len(self.body))}.get(name, default)
+
+            def read(self, _limit=-1):
+                return self.body
+
+        class Connection:
+            response = Response()
+            request_error = None
+
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def request(self, *_args, **_kwargs):
+                if self.request_error:
+                    raise self.request_error
+
+            def getresponse(self):
+                return self.response
+
+            def close(self):
+                pass
+
+        with patch.object(self.service, "_resolve_public_https", return_value=(
+            __import__("urllib.parse").parse.urlsplit("https://example.org/tasks.json"), ("93.184.216.34",)
+        )), patch("exercises.custom_tasks._PinnedHTTPSConnection", Connection):
+            result = self.service.fetch_json("https://example.org/tasks.json")
+            self.assertEqual(json.loads(result.content), {"ok": True})
+            Connection.response = Response()
+            Connection.response.status = 404
+            with self.assertRaises(TaskDownloadError):
+                self.service.fetch_json("https://example.org/tasks.json")
+            Connection.response = Response("text/html")
+            with self.assertRaises(TaskDownloadError):
+                self.service.fetch_json("https://example.org/tasks.json")
+            Connection.response = Response()
+            Connection.request_error = TimeoutError("timed out")
+            with self.assertRaises(TaskDownloadError):
+                self.service.fetch_json("https://example.org/tasks.json")
+        Connection.request_error = None
+
+    def test_url_export_validates_round_trip_and_never_overwrites(self) -> None:
+        source = json.dumps({
+            "question": "Ile to 2+2?",
+            "answers": {"B": "4", "A": "3"},
+            "correct": "B",
+        }, ensure_ascii=False)
+        fetched = Mock(content=source, final_url="https://example.org/quiz.json",
+                       source_name="quiz.json", downloaded_at="2026-12-16T10:00:00+00:00")
+        with tempfile.TemporaryDirectory() as output:
+            with patch.object(self.service, "fetch_json", return_value=fetched):
+                path1, content1 = self.service.download_and_export_json(
+                    "https://example.org/quiz.json", Path(output)
+                )
+                path2, content2 = self.service.download_and_export_json(
+                    "https://example.org/quiz.json", Path(output)
+                )
+            self.assertEqual(path1.name, "quiz.json")
+            self.assertEqual(path2.name, "quiz_1.json")
+            self.assertEqual(path1.read_text(encoding="utf-8"), content1)
+            exported = json.loads(content1)
+            self.assertEqual(exported["tasks"][0]["question"], "Ile to 2+2?")
+            self.assertEqual(exported["tasks"][0]["answer"], "4")
+            round_trip = self.service.preview_import(content1, self.other_user.id)
+            self.assertEqual(round_trip.valid_count, 1)
+            self.assertEqual(json.loads(content2)["tasks"][0]["answer"], "4")
+
+    def test_url_export_rejects_unrecognized_or_incomplete_json_without_saving(self) -> None:
+        fetched = Mock(content="<html>no tasks</html>", final_url="https://example.org/page",
+                       source_name="page.html", downloaded_at="2026-12-16T10:00:00+00:00")
+        with tempfile.TemporaryDirectory() as output:
+            with patch.object(self.service, "fetch_json", return_value=fetched):
+                with self.assertRaises((CustomTaskError, json.JSONDecodeError)):
+                    self.service.download_and_export_json("https://example.org/page", Path(output))
+            self.assertEqual(list(Path(output).iterdir()), [])
+
+            fetched.content = json.dumps({
+                "question": "Question without answer", "answers": {"A": "one"},
+                "correct": "C",
+            })
+            with patch.object(self.service, "fetch_json", return_value=fetched):
+                with self.assertRaises(CustomTaskError):
+                    self.service.download_and_export_json("https://example.org/page", Path(output))
+            self.assertEqual(list(Path(output).iterdir()), [])
 
     def test_import_requires_id_and_github_blob_link_is_normalized_to_raw_file(self) -> None:
         payload = json.loads(_bundle())

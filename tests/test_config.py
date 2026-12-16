@@ -65,7 +65,7 @@ class AppConfigTests(unittest.TestCase):
                 config = AppConfig()
                 self.assertEqual(config.content_dir, bundle / "data")
                 self.assertEqual(
-                    config.icon_path, bundle / "assets" / "icons" / "mathmaster.ico"
+                    config.icon_path, bundle / "assets" / "icons" / "mathmaster.icns"
                 )
 
     def test_explicit_data_directory_disables_legacy_auto_migration(self) -> None:
